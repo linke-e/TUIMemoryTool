@@ -1,14 +1,13 @@
 #!/bin/bash
 #===============================================================================
 #  memguard.sh —— 系统内存与进程优先级监控告警工具
-#  《Linux 操作系统》课程设计 · 题目 1
 #
 #  功能:
 #    1. 采集 /proc/meminfo 中 MemTotal / MemAvailable, 计算内存使用率;
 #    2. 采集指定进程 /proc/[pid]/status 中 VmRSS / VmSize / State;
 #    3. 用 ps 观察 nice / priority, 支持 renice 调整并输出前后对比;
-#    4. 内存使用率超过阈值时屏幕告警(选做: 写入日志文件);
-#    5. 选做: 固定间隔循环采集、采集次数控制、awk 一行统计与汇总;
+#    4. 内存使用率超过阈值时屏幕告警(可写入日志文件);
+#    5. 固定间隔循环采集、采集次数控制、awk 一行统计与汇总;
 #    6. v1.1.0: 结果图形化 —— 使用率/进程内存柱状条 + 历史走势图,
 #       图形与具体数值同时展示, 颜色随阈值分级(绿/黄/红);
 #    7. v1.1.0: -P 全进程动态监控视图 —— 一次遍历 /proc 采集全部活跃进程,
@@ -24,7 +23,7 @@
 #    -n NUM    采集次数, 0 表示无限循环, 默认 1
 #    -r DELTA  对目标进程执行一次 renice, DELTA 为 nice 增量(默认 +5)
 #    -t MB     由本工具自动创建测试子进程, 占用约 MB MB 内存(演示用)
-#    -l FILE   将每次采集结果追加写入日志文件(选做)
+#    -l FILE   将每次采集结果追加写入日志文件
 #    -P        进入全进程动态监控视图(默认间隔 2s, 持续刷新直到 q; 忽略 -p/-t/-r/-l)
 #    -N NUM    -P 模式仅显示内存/CPU 占用最多的前 NUM 个进程(默认按屏幕高度截取)
 #    -h        显示帮助
@@ -91,7 +90,7 @@ usage() {
   -n NUM    采集次数, 0 表示无限循环, 默认 1
   -r DELTA  对目标进程执行一次 renice, DELTA 为 nice 增量(默认 +5)
   -t MB     自动创建测试子进程并占用约 MB MB 内存(演示用)
-  -l FILE   将采集结果追加写入日志文件(选做)
+  -l FILE   将采集结果追加写入日志文件
   -P        全进程动态监控视图: 全屏类 top, 持续刷新直到按 q, 退出后
             最后一帧保留在终端; [s]切换按CPU排序 [r]立即刷新 (忽略 -p/-t/-r/-l)
   -N NUM    -P 模式仅显示内存/CPU 占用最多的前 NUM 个进程
@@ -268,7 +267,7 @@ do_renice() {
 priority 相应由 ${before_pri} 变为 ${after_pri}, 获得CPU时间片的机会降低。"
 }
 
-# one_line: 选做——用 awk 生成一行统计
+# one_line: 用 awk 生成一行统计
 one_line() {
     local pid=$1
     awk -v ts="$(date '+%F %T')" -v pct="$MEM_PCT" -v th="$THRESHOLD" \
@@ -294,7 +293,7 @@ log_write() {
         "$1" "$2" "$3" "$4" "$5" >> "$LOGFILE"
 }
 
-# summary: 选做——用 awk 对日志做一次汇总统计
+# summary: 用 awk 对日志做一次汇总统计
 summary() {
     [ -n "$LOGFILE" ] && [ -s "$LOGFILE" ] || return 0
     msg "${CYAN}[日志汇总]${RESET} awk 统计 $LOGFILE"
@@ -610,7 +609,7 @@ sample() {
         fi
     fi
 
-    # 选做: awk 一行统计
+    # awk 一行统计
     printf '%s[一行统计]%s ' "$CYAN" "$RESET"
     one_line "$TARGET_PID"
 
@@ -632,7 +631,7 @@ main() {
 
     # -P 模式: 全进程动态监控视图(其余采集类选项不适用)
     if (( PROCS_MODE )); then
-        [ -z "$I_SET" ] && INTERVAL=2     # 视图默认 2s 刷新
+        [ -z "$I_SET" ] && INTERVAL=30     # 视图默认 30s 刷新
         [ $N_SET -eq 0 ] && COUNT=0       # 视图默认持续刷新, 由 q/Ctrl+C 退出
         [ -n "$TARGET_PID" ]   && msg "${YELLOW}[提示]${RESET} -P 模式忽略 -p"
         [ -n "$HOG_MB" ]       && msg "${YELLOW}[提示]${RESET} -P 模式忽略 -t"
@@ -648,7 +647,7 @@ main() {
     # -t 模式: 创建测试子进程
     [ -n "$HOG_MB" ] && spawn_hog
 
-    # 必做: 对测试进程执行一次 renice 并对比
+    # 对测试进程执行一次 renice 并输出前后对比
     if [ -n "$RENICE_DELTA" ]; then
         [ -n "$TARGET_PID" ] || { err "-r 需要先指定 -p PID 或 -t MB"; exit 1; }
         do_renice "$TARGET_PID" "$RENICE_DELTA" || exit 1
