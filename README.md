@@ -1,7 +1,5 @@
 # memguard —— 系统内存与进程优先级监控告警工具
 
-《Linux 操作系统》课程设计 · 题目 1
-
 采集系统内存（`/proc/meminfo`）与指定进程（`/proc/[pid]/status`）的内存、状态、nice/priority 信息，
 在内存使用率超过阈值时告警，并支持对测试进程执行一次 `renice` 输出前后对比。
 
