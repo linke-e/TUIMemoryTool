@@ -12,7 +12,10 @@
 #    6. v1.1.0: 结果图形化 —— 使用率/进程内存柱状条 + 历史走势图,
 #       图形与具体数值同时展示, 颜色随阈值分级(绿/黄/红);
 #    7. v1.1.0: -P 全进程动态监控视图 —— 一次遍历 /proc 采集全部活跃进程,
-#       实时计算相邻采样差值的 CPU%, 终端全屏动态刷新(类 top, q 退出)。
+#       实时计算相邻采样差值的 CPU%, 终端全屏动态刷新(类 top, q 退出);
+#    8. v1.2.0: -P 默认持续刷新直到 q(修复默认单帧闪退); 退出后最后一帧
+#       保留在终端屏幕(普通屏原地刷新, 不再使用备用屏幕缓冲);
+#       新增 -N NUM 仅显示内存/CPU 占用最多的前 NUM 个进程。
 #
 #  用法: ./memguard.sh [选项]
 #    -p PID    指定被监控的进程 PID (可选, 不指定则只监控系统内存)
@@ -22,7 +25,8 @@
 #    -r DELTA  对目标进程执行一次 renice, DELTA 为 nice 增量(默认 +5)
 #    -t MB     由本工具自动创建测试子进程, 占用约 MB MB 内存(演示用)
 #    -l FILE   将每次采集结果追加写入日志文件(选做)
-#    -P        进入全进程动态监控视图(默认间隔 2s, q 退出; 忽略 -p/-t/-r/-l)
+#    -P        进入全进程动态监控视图(默认间隔 2s, 持续刷新直到 q; 忽略 -p/-t/-r/-l)
+#    -N NUM    -P 模式仅显示内存/CPU 占用最多的前 NUM 个进程(默认按屏幕高度截取)
 #    -h        显示帮助
 #
 #  示例:
@@ -33,7 +37,7 @@
 #    ./memguard.sh -P -i 2                      # 全进程动态监控
 #===============================================================================
 
-VERSION="1.1.0"
+VERSION="1.2.0"
 
 #---------------- 全局默认参数 ----------------
 INTERVAL=3          # 采集间隔(秒)
@@ -48,9 +52,11 @@ SAMPLE_NO=0         # 当前采样序号
 ALARM_CNT=0         # 告警次数
 PROCS_MODE=0        # -P: 全进程监控视图
 SORT_BY="rss"       # 进程视图排序键: rss | cpu
+TOP_N=""            # -N: 仅显示前 N 个进程(空=按屏幕高度自动截取)
 I_SET=0             # 用户是否显式传入 -i
+N_SET=0             # 用户是否显式传入 -n
 TTY_IO=0            # 终端是否可用于全屏交互
-SCREEN_ON=0         # 是否已进入备用屏幕缓冲
+SCREEN_ON=0         # -P 视图是否已隐藏光标(退出时需恢复)
 REFRESH_CNT=0       # 进程视图已刷新帧数
 MEM_TOTAL_KB=0      # 系统 MemTotal(kB), 供百分比计算
 MEM_AVAIL_KB=0      # 系统 MemAvailable(kB)
@@ -86,18 +92,21 @@ usage() {
   -r DELTA  对目标进程执行一次 renice, DELTA 为 nice 增量(默认 +5)
   -t MB     自动创建测试子进程并占用约 MB MB 内存(演示用)
   -l FILE   将采集结果追加写入日志文件(选做)
-  -P        全进程动态监控视图: 全屏类 top, 默认按内存排序,
-            [s]切换按CPU排序 [r]立即刷新 [q]退出 (忽略 -p/-t/-r/-l)
+  -P        全进程动态监控视图: 全屏类 top, 持续刷新直到按 q, 退出后
+            最后一帧保留在终端; [s]切换按CPU排序 [r]立即刷新 (忽略 -p/-t/-r/-l)
+  -N NUM    -P 模式仅显示内存/CPU 占用最多的前 NUM 个进程
+            (默认按屏幕高度自动截取, 终端下最多为可容纳行数)
   -h        显示本帮助
 示例: ./memguard.sh -p \$! -m 70 -n 3 -i 2 -r 10 -l demo.log
       ./memguard.sh -P -i 2
+      ./memguard.sh -P -N 10 -i 1
 EOF
 }
 
 #---------------- 子进程清理 ----------------
 # cleanup: 由 trap 在退出/中断时调用, 负责:
 #   1) 杀掉自动创建的测试子进程(-t 模式), 避免遗留后台进程;
-#   2) 恢复终端(退出备用屏幕缓冲、重新显示光标);
+#   2) 恢复终端(重新显示被隐藏的光标; 最后一帧保留在普通屏幕上);
 #   3) 删除临时文件并给出结束提示。
 cleanup() {
     local rc=$?
@@ -108,7 +117,7 @@ cleanup() {
         msg "${CYAN}[清理]${RESET} 测试子进程 $HOG_PID 已终止"
     fi
     if [ "$SCREEN_ON" = 1 ]; then
-        printf '\e[?25h\e[?1049l'   # 恢复光标 + 退出备用屏幕
+        printf '\e[?25h'            # 重新显示光标(画面保留在普通屏幕)
         SCREEN_ON=0
     fi
     [ -f "$TMPFILE" ] && rm -f "$TMPFILE"
@@ -406,9 +415,19 @@ procs_render() {
     for k in "${!PREV_J[@]}"; do [[ -n "${CURJ[$k]+x}" ]] || unset "PREV_J[$k]"; done
     for k in "${!CURJ[@]}"; do PREV_J[$k]=${CURJ[$k]}; done
 
-    # --- 5) 排序(默认按 RSS, 可切 CPU)并截取屏幕能容纳的行数 ---
+    # --- 5) 排序(默认按 RSS, 可切 CPU)并截取显示行数 ---
     local total_procs=${#rows[@]}
-    local maxrows=$(( TERM_LINES - 6 )); (( maxrows < 5 )) && maxrows=5
+    # 普通屏原地刷新: 预留 1 行防止末行换行引发滚屏; 头部 5 行 + 页脚 1 行
+    local maxrows=$(( TERM_LINES - 7 )); (( maxrows < 5 )) && maxrows=5
+    # -N: 指定仅显示前 N 个; 终端下仍受屏幕可容纳行数限制
+    local scrcap=$maxrows capnote=""
+    if [ -n "$TOP_N" ]; then
+        maxrows=$TOP_N
+        if (( TTY_IO )) && (( maxrows > scrcap )); then
+            maxrows=$scrcap
+            capnote=" (屏幕仅能容纳 ${scrcap} 行)"
+        fi
+    fi
     local shown=()
     if (( total_procs > 0 )); then
         local sortkeys="-k1,1nr -k6,6rn"
@@ -466,7 +485,7 @@ procs_render() {
     local warn="" p10="${MEM_PCT//./}"
     [[ "$MEM_PCT" != *.* ]] && p10="${MEM_PCT}0"
     (( p10 >= THRESHOLD * 10 )) && warn="  ${RED}⚠ 内存使用率已达阈值!${RESET}"
-    printf '%s%s\n' "共 ${total_procs} 个进程, 按${sortname}降序显示前 ${#shown[@]}${warn}" "$clr"
+    printf '%s%s\n' "共 ${total_procs} 个进程, 按${sortname}降序显示前 ${#shown[@]}${capnote}${warn}" "$clr"
     (( TTY_IO )) && printf '\e[J'
     (( TTY_IO )) || printf '\n'
 }
@@ -484,7 +503,8 @@ procs_view() {
     PAGE_KB=$(( $(getconf PAGESIZE 2>/dev/null || echo 4096) / 1024 ))
     CPU_DENOM10=$(( i10 * clk * ncpu )); (( CPU_DENOM10 < 1 )) && CPU_DENOM10=1
 
-    (( TTY_IO )) && { printf '\e[?1049h\e[?25l'; SCREEN_ON=1; }
+    # 普通屏原地刷新(类 watch): 不进备用屏幕缓冲, 退出后最后一帧保留在终端历史
+    (( TTY_IO )) && { printf '\e[?25l'; SCREEN_ON=1; }
 
     local renders=0 key esc=$'\e'
     while :; do
@@ -512,7 +532,7 @@ procs_view() {
     done
 
     if [ "$SCREEN_ON" = 1 ]; then
-        printf '\e[?25h\e[?1049l'
+        printf '\e[?25h'
         SCREEN_ON=0
         msg "${GREEN}[完成]${RESET} 进程监控共刷新 $REFRESH_CNT 帧"
     fi
@@ -520,16 +540,17 @@ procs_view() {
 
 # parse_args: 参数解析与合法性检查(错误处理重点)
 parse_args() {
-    while getopts ":p:m:i:n:r:t:l:Ph" opt; do
+    while getopts ":p:m:i:n:r:t:l:PN:h" opt; do
         case $opt in
             p) TARGET_PID=$OPTARG ;;
             m) THRESHOLD=$OPTARG ;;
             i) INTERVAL=$OPTARG; I_SET=1 ;;
-            n) COUNT=$OPTARG ;;
+            n) COUNT=$OPTARG; N_SET=1 ;;
             r) RENICE_DELTA=$OPTARG ;;
             t) HOG_MB=$OPTARG ;;
             l) LOGFILE=$OPTARG ;;
             P) PROCS_MODE=1 ;;
+            N) TOP_N=$OPTARG ;;
             h) usage; exit 0 ;;
             \?) die "未知选项 -$OPTARG" ;;
             :)  die "选项 -$OPTARG 需要参数" ;;
@@ -537,6 +558,12 @@ parse_args() {
     done
     shift $((OPTIND - 1))
     [ $# -eq 0 ] || die "不接受多余参数: $*"
+
+    # -N: 显示条数, 正整数
+    if [ -n "$TOP_N" ]; then
+        [[ "$TOP_N" =~ ^[0-9]+$ ]] && [ "$TOP_N" -ge 1 ] \
+            || die "显示条数 -N 必须是正整数, 当前为: $TOP_N"
+    fi
 
     # 阈值: 1~100 的整数
     [[ "$THRESHOLD" =~ ^[0-9]+$ ]] && [ "$THRESHOLD" -ge 1 ] && [ "$THRESHOLD" -le 100 ] \
@@ -606,6 +633,7 @@ main() {
     # -P 模式: 全进程动态监控视图(其余采集类选项不适用)
     if (( PROCS_MODE )); then
         [ -z "$I_SET" ] && INTERVAL=2     # 视图默认 2s 刷新
+        [ $N_SET -eq 0 ] && COUNT=0       # 视图默认持续刷新, 由 q/Ctrl+C 退出
         [ -n "$TARGET_PID" ]   && msg "${YELLOW}[提示]${RESET} -P 模式忽略 -p"
         [ -n "$HOG_MB" ]       && msg "${YELLOW}[提示]${RESET} -P 模式忽略 -t"
         [ -n "$RENICE_DELTA" ] && msg "${YELLOW}[提示]${RESET} -P 模式忽略 -r"
