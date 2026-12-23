@@ -14,7 +14,10 @@
 #       实时计算相邻采样差值的 CPU%, 终端全屏动态刷新(类 top, q 退出);
 #    8. v1.2.0: -P 默认持续刷新直到 q(修复默认单帧闪退); 退出后最后一帧
 #       保留在终端屏幕(普通屏原地刷新, 不再使用备用屏幕缓冲);
-#       新增 -N NUM 仅显示内存/CPU 占用最多的前 NUM 个进程。
+#       新增 -N NUM 仅显示内存/CPU 占用最多的前 NUM 个进程;
+#    9. v1.2.1: 走势图自适应量程(按最近采样的最小~最大值归一, 小幅波动
+#       也呈阶梯变化)、每 10 个采样分组空格、改用青色与柱状图区分,
+#       并随图展示数值区间; 修复使用率 <1% 时百分比串被当作八进制的隐患。
 #
 #  用法: ./memguard.sh [选项]
 #    -p PID    指定被监控的进程 PID (可选, 不指定则只监控系统内存)
@@ -36,7 +39,7 @@
 #    ./memguard.sh -P -i 2                      # 全进程动态监控
 #===============================================================================
 
-VERSION="1.2.0"
+VERSION="1.2.1"
 
 #---------------- 全局默认参数 ----------------
 INTERVAL=3          # 采集间隔(秒)
@@ -126,12 +129,17 @@ cleanup() {
 trap cleanup EXIT INT TERM
 
 #---------------- 图形工具 ----------------
+# pct_to_tenths: "百分比字符串" -> "百分数×10" 的整数(纯 bash 算术, 避免浮点)
+#   用 10# 强制十进制, 避免 "0.8" -> "08" 被 bash 当作八进制
+pct_to_tenths() {
+    local digits="${1//./}"
+    [[ "$digits" =~ ^[0-9]+$ ]] || digits=0
+    if [[ "$1" == *.* ]]; then printf '%s' $((10#$digits)); else printf '%s' $((10#${digits}0)); fi
+}
+
 # level_color: 依据百分比与阈值返回颜色(绿 <70%阈值 / 黄 ≥70%阈值 / 红 ≥阈值)
-#   内部用"百分数×10"的整数比较, 避免浮点运算
 level_color() {
-    local pct="$1" pct10="${1//./}" th10=$(( THRESHOLD * 10 ))
-    [[ "$pct" != *.* ]] && pct10="${pct}0"
-    [[ "$pct10" =~ ^[0-9]+$ ]] || pct10=0
+    local pct10=$(pct_to_tenths "$1") th10=$(( THRESHOLD * 10 ))
     if   (( pct10 >= th10 )); then printf '%s' "$RED"
     elif (( pct10 * 10 >= th10 * 7 )); then printf '%s' "$YELLOW"
     else printf '%s' "$GREEN"; fi
@@ -140,9 +148,8 @@ level_color() {
 # bar: 生成柱状条 bar <百分比> [宽度(默认30)] [颜色(缺省按阈值分级)]
 #   输出"实心块+空心块"并染色, 数值由调用方紧跟其后展示
 bar() {
-    local pct="$1" width="${2:-30}" color="${3:-}" pct10="${1//./}" filled
-    [[ "$pct" != *.* ]] && pct10="${pct}0"
-    [[ "$pct10" =~ ^[0-9]+$ ]] || pct10=0
+    local pct="$1" width="${2:-30}" color="${3:-}" filled
+    local pct10=$(pct_to_tenths "$pct")
     [ -z "$color" ] && color=$(level_color "$pct")
     filled=$(( pct10 * width / 1000 ))
     (( filled > width )) && filled=$width
@@ -153,14 +160,33 @@ bar() {
 }
 
 # sparkline: 把使用率历史渲染成 ▁▂▃▄▅▆▇█ 迷你走势图(每格一次采样)
+#   - 自适应量程: 按 [历史最小值, 历史最大值] 归一, 小幅波动也能拉开阶梯变化
+#     (固定 0~100% 刻度时, 使用率在同一档位内波动会连成一条平带);
+#   - 每 10 个采样插入一个空格分组, 避免整行连成一片;
+#   - 结果写入全局 HISTORY_BLOCKS 与量程 SPARK_MIN / SPARK_MAX。
+#     注意: 不经命令替换返回(子 shell 会丢失全局变量), 调用方直接引用全局变量。
 sparkline() {
-    local out="" v idx
+    local v v10 min10="" max10="" span idx out="" i=0
     for v in "${HISTORY_PCT[@]}"; do
-        idx=$(( ${v%%.*} * 8 / 100 ))
-        (( idx > 7 )) && idx=7
-        out+="${SPARK_BLOCKS:$idx:1}"
+        v10=$(pct_to_tenths "$v")
+        if [ -z "$min10" ] || (( v10 < min10 )); then min10=$v10; fi
+        if [ -z "$max10" ] || (( v10 > max10 )); then max10=$v10; fi
     done
-    printf '%s' "$out"
+    SPARK_MIN="$((min10/10)).$((min10%10))"
+    SPARK_MAX="$((max10/10)).$((max10%10))"
+    span=$(( max10 - min10 ))
+    for v in "${HISTORY_PCT[@]}"; do
+        v10=$(pct_to_tenths "$v")
+        if (( span <= 0 )); then
+            out+="▄"                                   # 完全无波动: 画一条中线
+        else
+            idx=$(( (v10 - min10) * 7 / span )); (( idx > 7 )) && idx=7
+            out+="${SPARK_BLOCKS:$idx:1}"
+        fi
+        i=$((i + 1))
+        (( i % 10 == 0 )) && out+=" "
+    done
+    HISTORY_BLOCKS="$out"
 }
 
 # push_history: 追加一次使用率, 最多保留 40 次
@@ -450,7 +476,8 @@ procs_render() {
     printf '%s%s\n' "  $(bar "$MEM_PCT" 30) ${BOLD}${MEM_PCT}%${RESET} (阈值 ${THRESHOLD}%)  已用 $(( used / 1024 )) MB / 共 $(( total / 1024 )) MB  可用 $(( avail / 1024 )) MB" "$clr"
 
     if (( ${#HISTORY_PCT[@]} > 1 )); then
-        printf '%s%s\n' "  走势 $(level_color "$MEM_PCT")$(sparkline)${RESET} (最近 ${#HISTORY_PCT[@]} 次)" "$clr"
+        sparkline
+        printf '%s%s\n' "  走势 ${CYAN}${HISTORY_BLOCKS}${RESET} ${SPARK_MIN}%~${SPARK_MAX}% (最近 ${#HISTORY_PCT[@]} 次)" "$clr"
     else
         printf '%s%s\n' "" "$clr"
     fi
@@ -481,8 +508,7 @@ procs_render() {
         printf '%s%s\n' "$line" "$clr"
     done
 
-    local warn="" p10="${MEM_PCT//./}"
-    [[ "$MEM_PCT" != *.* ]] && p10="${MEM_PCT}0"
+    local warn="" p10=$(pct_to_tenths "$MEM_PCT")
     (( p10 >= THRESHOLD * 10 )) && warn="  ${RED}⚠ 内存使用率已达阈值!${RESET}"
     printf '%s%s\n' "共 ${total_procs} 个进程, 按${sortname}降序显示前 ${#shown[@]}${capnote}${warn}" "$clr"
     (( TTY_IO )) && printf '\e[J'
@@ -589,9 +615,10 @@ sample() {
     echo
     msg "${BOLD}──────── 第 $SAMPLE_NO 次采集  [$(date '+%F %T')] ────────${RESET}"
     show_mem || return 1
-    # 图形化: 迷你走势图(自第 2 次采样起显示)
+    # 图形化: 迷你走势图(自第 2 次采样起显示, 青色与上方柱状图区分)
     if (( ${#HISTORY_PCT[@]} > 1 )); then
-        msg "  使用率走势   : $(level_color "$MEM_PCT")$(sparkline)${RESET} (最近 ${#HISTORY_PCT[@]} 次)"
+        sparkline
+        msg "  使用率走势   : ${CYAN}${HISTORY_BLOCKS}${RESET} ${SPARK_MIN}%~${SPARK_MAX}% (最近 ${#HISTORY_PCT[@]} 次)"
     fi
     local rss_kb="-" ni="-" pri="-" state="-" alarm_flag=0
 
